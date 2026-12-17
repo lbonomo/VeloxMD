@@ -1,5 +1,9 @@
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
 import 'package:veloxmd/widgets/markdown_viewer.dart';
 import 'package:veloxmd/widgets/mermaid_view.dart';
 
@@ -579,5 +583,108 @@ print("Hello World");
       (widget) => widget is Tooltip && widget.message == 'Copy to clipboard',
     );
     expect(tooltipFinder, findsOneWidget);
+  });
+
+  testWidgets('resolves relative local images in preview and inside tables', (
+    tester,
+  ) async {
+    final tempDir = Directory.systemTemp.createTempSync('veloxmd_img_test');
+    addTearDown(() => tempDir.deleteSync(recursive: true));
+
+    final subDir = Directory(p.join(tempDir.path, 'capturas'))..createSync();
+    final pngBytes = base64Decode(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+    );
+    final img1 = File(p.join(subDir.path, 'one.png'))..writeAsBytesSync(pngBytes);
+    final img2 = File(p.join(subDir.path, 'two.png'))..writeAsBytesSync(pngBytes);
+
+    final controller = ScrollController();
+    addTearDown(controller.dispose);
+    await tester.binding.setSurfaceSize(const Size(1000, 1200));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: MarkdownViewer(
+            content: '''
+![Standalone](capturas/one.png)
+
+| First | Second |
+| :---: | :---: |
+| ![One](capturas/one.png) | ![Two](capturas/two.png) |
+''',
+            scrollController: controller,
+            // Intentionally no trailing separator (matches p.dirname output).
+            basePath: tempDir.path,
+          ),
+        ),
+      ),
+    );
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 50)),
+    );
+    await tester.pump();
+
+    final images = tester
+        .widgetList<Image>(find.byType(Image, skipOffstage: false))
+        .toList();
+    expect(images, hasLength(3));
+    final filePaths = images
+        .map((img) => (img.image as FileImage).file.path)
+        .toList();
+    expect(filePaths, [img1.path, img1.path, img2.path]);
+  });
+
+  testWidgets('renders fallback widget for missing local images', (
+    tester,
+  ) async {
+    final controller = ScrollController();
+    addTearDown(controller.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: MarkdownViewer(
+            content: '![Missing capture](does-not-exist.png)',
+            scrollController: controller,
+            basePath: '/tmp',
+          ),
+        ),
+      ),
+    );
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 50)),
+    );
+    await tester.pump();
+
+    expect(find.byIcon(Icons.broken_image_outlined), findsOneWidget);
+    expect(find.text('Missing capture'), findsOneWidget);
+  });
+
+  testWidgets('renders inline data URI images in preview', (tester) async {
+    const dataUri =
+        'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    final controller = ScrollController();
+    addTearDown(controller.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: MarkdownViewer(
+            content: '![Pixel]($dataUri)',
+            scrollController: controller,
+            basePath: '.',
+          ),
+        ),
+      ),
+    );
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 50)),
+    );
+    await tester.pump();
+
+    final image = tester.widget<Image>(find.byType(Image, skipOffstage: false));
+    expect(image.image, isA<MemoryImage>());
   });
 }
