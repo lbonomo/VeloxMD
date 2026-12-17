@@ -1,10 +1,12 @@
 import 'dart:io';
 import 'dart:typed_data';
 import 'package:flutter/services.dart' show rootBundle;
+import 'package:http/http.dart' as http;
 import 'package:markdown/markdown.dart' as md;
-import 'package:path/path.dart' as p;
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
+
+import 'image_resolver.dart';
 
 /// Holds fonts used for PDF generation.
 class PdfFontConfig {
@@ -73,9 +75,13 @@ class PdfExportService {
     final lines = markdown.split(RegExp(r'\r?\n'));
     final astNodes = document.parseLines(lines);
 
+    const horizontalMargin = 40.0;
+    const verticalMargin = 40.0;
     final converter = _MarkdownToPdfConverter(
       fonts: fonts,
       basePath: basePath,
+      contentWidth: pageFormat.width - horizontalMargin * 2,
+      contentHeight: pageFormat.height - verticalMargin * 2,
     );
     final contentWidgets = await converter.convertNodes(astNodes);
 
@@ -83,7 +89,10 @@ class PdfExportService {
       pw.MultiPage(
         pageFormat: pageFormat,
         maxPages: 1000,
-        margin: const pw.EdgeInsets.symmetric(horizontal: 40, vertical: 40),
+        margin: const pw.EdgeInsets.symmetric(
+          horizontal: horizontalMargin,
+          vertical: verticalMargin,
+        ),
         header: (context) {
           if (title == null || title.isEmpty || context.pageNumber == 1) {
             return pw.SizedBox(height: 8);
@@ -179,10 +188,14 @@ class _MarkdownToPdfConverter {
   _MarkdownToPdfConverter({
     required this.fonts,
     this.basePath,
+    required this.contentWidth,
+    required this.contentHeight,
   });
 
   final PdfFontConfig fonts;
   final String? basePath;
+  final double contentWidth;
+  final double contentHeight;
 
   static const _textPrimary = PdfColor.fromInt(0xFF1F2328);
   static const _textMuted = PdfColor.fromInt(0xFF656D76);
@@ -253,7 +266,7 @@ class _MarkdownToPdfConverter {
         return _buildCodeBlock(node);
 
       case 'table':
-        return _buildTable(node);
+        return await _buildTable(node);
 
       case 'hr':
         return [
@@ -321,17 +334,28 @@ class _MarkdownToPdfConverter {
   }
 
   Future<List<pw.Widget>> _buildParagraph(md.Element element) async {
-    final children = element.children;
-    // Check if the paragraph contains only an image
-    if (children != null &&
-        children.length == 1 &&
-        children.first is md.Element &&
-        (children.first as md.Element).tag == 'img') {
-      final imgWidget = await _buildImageElement(children.first as md.Element);
-      if (imgWidget != null) return [imgWidget];
+    final children = element.children ?? [];
+    final baseStyle = pw.TextStyle(
+      font: fonts.regular,
+      fontSize: 10.5,
+      color: _textPrimary,
+      lineSpacing: 1.4,
+    );
+
+    if (_containsImage(element)) {
+      return await _buildMixedInlineWidgets(
+        children,
+        baseStyle: baseStyle,
+        crossAxisAlignment: pw.CrossAxisAlignment.start,
+        maxImageWidth: contentWidth,
+        maxImageHeight: (contentHeight * 0.45).clamp(120.0, 360.0),
+        showImageCaption: true,
+        imageVerticalPadding: 8,
+        textBottomPadding: 8,
+      );
     }
 
-    final spans = _convertInlineNodes(children ?? []);
+    final spans = _convertInlineNodes(children);
     return [
       pw.Padding(
         padding: const pw.EdgeInsets.only(bottom: 8),
@@ -340,12 +364,7 @@ class _MarkdownToPdfConverter {
             children: spans.isEmpty
                 ? [pw.TextSpan(text: element.textContent)]
                 : spans,
-            style: pw.TextStyle(
-              font: fonts.regular,
-              fontSize: 10.5,
-              color: _textPrimary,
-              lineSpacing: 1.4,
-            ),
+            style: baseStyle,
           ),
         ),
       ),
@@ -626,10 +645,17 @@ class _MarkdownToPdfConverter {
     return widgets;
   }
 
-  List<pw.Widget> _buildTable(md.Element tableElement) {
+  Future<List<pw.Widget>> _buildTable(md.Element tableElement) async {
     final rows = <pw.TableRow>[];
     final tableChildren = tableElement.children;
     if (tableChildren == null) return const [];
+
+    final hasImages = _containsImage(tableElement);
+    final maxColumns = _countTableColumns(tableElement);
+    final double? cellMaxWidth = hasImages && maxColumns > 0
+        ? ((contentWidth / maxColumns) - 14).clamp(40.0, contentWidth)
+        : null;
+    final double cellMaxHeight = (contentHeight * 0.42).clamp(120.0, 290.0);
 
     for (final section in tableChildren) {
       if (section is! md.Element) continue;
@@ -644,25 +670,18 @@ class _MarkdownToPdfConverter {
             final cells = <pw.Widget>[];
             for (final th in trChildren) {
               if (th is md.Element && th.tag == 'th') {
-                cells.add(
-                  pw.Container(
-                    padding: const pw.EdgeInsets.all(6),
-                    alignment: _parseAlignment(th.attributes['align']),
-                    child: pw.Text(
-                      th.textContent.trim(),
-                      style: pw.TextStyle(
-                        font: fonts.bold,
-                        fontSize: 9.5,
-                        color: _textPrimary,
-                      ),
-                    ),
-                  ),
-                );
+                cells.add(await _buildTableCell(
+                  th,
+                  isHeader: true,
+                  maxImageWidth: cellMaxWidth,
+                  maxImageHeight: cellMaxHeight,
+                ));
               }
             }
             if (cells.isNotEmpty) {
               rows.add(
                 pw.TableRow(
+                  repeat: true,
                   decoration: const pw.BoxDecoration(color: _codeBg),
                   children: cells,
                 ),
@@ -679,25 +698,12 @@ class _MarkdownToPdfConverter {
             final cells = <pw.Widget>[];
             for (final td in trChildren) {
               if (td is md.Element && td.tag == 'td') {
-                final spans = _convertInlineNodes(td.children ?? []);
-                cells.add(
-                  pw.Container(
-                    padding: const pw.EdgeInsets.all(6),
-                    alignment: _parseAlignment(td.attributes['align']),
-                    child: pw.RichText(
-                      text: pw.TextSpan(
-                        children: spans.isEmpty
-                            ? [pw.TextSpan(text: td.textContent.trim())]
-                            : spans,
-                        style: pw.TextStyle(
-                          font: fonts.regular,
-                          fontSize: 9,
-                          color: _textPrimary,
-                        ),
-                      ),
-                    ),
-                  ),
-                );
+                cells.add(await _buildTableCell(
+                  td,
+                  isHeader: false,
+                  maxImageWidth: cellMaxWidth,
+                  maxImageHeight: cellMaxHeight,
+                ));
               }
             }
             if (cells.isNotEmpty) {
@@ -718,21 +724,12 @@ class _MarkdownToPdfConverter {
         final cells = <pw.Widget>[];
         for (final cell in sectionChildren) {
           if (cell is md.Element) {
-            final isHeader = cell.tag == 'th';
-            cells.add(
-              pw.Container(
-                padding: const pw.EdgeInsets.all(6),
-                alignment: _parseAlignment(cell.attributes['align']),
-                child: pw.Text(
-                  cell.textContent.trim(),
-                  style: pw.TextStyle(
-                    font: isHeader ? fonts.bold : fonts.regular,
-                    fontSize: 9,
-                    color: _textPrimary,
-                  ),
-                ),
-              ),
-            );
+            cells.add(await _buildTableCell(
+              cell,
+              isHeader: cell.tag == 'th',
+              maxImageWidth: cellMaxWidth,
+              maxImageHeight: cellMaxHeight,
+            ));
           }
         }
         if (cells.isNotEmpty) {
@@ -743,14 +740,203 @@ class _MarkdownToPdfConverter {
 
     if (rows.isEmpty) return const [];
 
+    final table = pw.Table(
+      border: pw.TableBorder.all(color: _codeBorder, width: 0.6),
+      defaultColumnWidth: hasImages
+          ? const pw.FlexColumnWidth()
+          : const pw.IntrinsicColumnWidth(),
+      defaultVerticalAlignment: hasImages
+          ? pw.TableCellVerticalAlignment.middle
+          : pw.TableCellVerticalAlignment.top,
+      children: rows,
+    );
+
+    // Keep compact image tables (e.g. header + single image row) together so
+    // MultiPage does not leave an orphan header row at the bottom of a page.
+    if (hasImages && rows.length <= 2) {
+      return [
+        pw.Inseparable(
+          child: pw.Padding(
+            padding: const pw.EdgeInsets.symmetric(vertical: 6),
+            child: table,
+          ),
+        ),
+      ];
+    }
+
     return [
       pw.SizedBox(height: 6),
-      pw.Table(
-        border: pw.TableBorder.all(color: _codeBorder, width: 0.6),
-        children: rows,
-      ),
+      table,
       pw.SizedBox(height: 6),
     ];
+  }
+
+  Future<pw.Widget> _buildTableCell(
+    md.Element cell, {
+    required bool isHeader,
+    required double? maxImageWidth,
+    required double maxImageHeight,
+  }) async {
+    final alignment = _parseAlignment(cell.attributes['align']);
+    final baseStyle = pw.TextStyle(
+      font: isHeader ? fonts.bold : fonts.regular,
+      fontSize: isHeader ? 9.5 : 9,
+      color: _textPrimary,
+    );
+
+    if (_containsImage(cell)) {
+      final crossAxis = _crossAxisForAlignment(alignment);
+      final widgets = await _buildMixedInlineWidgets(
+        cell.children ?? [],
+        baseStyle: baseStyle,
+        crossAxisAlignment: crossAxis,
+        maxImageWidth: maxImageWidth,
+        maxImageHeight: maxImageHeight,
+        showImageCaption: false,
+        imageVerticalPadding: 2,
+        textBottomPadding: 2,
+      );
+      final child = widgets.isEmpty
+          ? pw.SizedBox.shrink()
+          : widgets.length == 1
+              ? widgets.first
+              : pw.Column(
+                  crossAxisAlignment: crossAxis,
+                  mainAxisSize: pw.MainAxisSize.min,
+                  children: widgets,
+                );
+      return pw.Container(
+        padding: const pw.EdgeInsets.all(6),
+        alignment: alignment,
+        child: child,
+      );
+    }
+
+    final spans = _convertInlineNodes(cell.children ?? []);
+    return pw.Container(
+      padding: const pw.EdgeInsets.all(6),
+      alignment: alignment,
+      child: pw.RichText(
+        text: pw.TextSpan(
+          children: spans.isEmpty
+              ? [pw.TextSpan(text: cell.textContent.trim())]
+              : spans,
+          style: baseStyle,
+        ),
+      ),
+    );
+  }
+
+  int _countTableColumns(md.Element tableElement) {
+    var maxCols = 0;
+    for (final section in tableElement.children ?? <md.Node>[]) {
+      if (section is! md.Element) continue;
+      if (section.tag == 'tr') {
+        final count = section.children?.whereType<md.Element>().length ?? 0;
+        if (count > maxCols) maxCols = count;
+      } else if (section.tag == 'thead' || section.tag == 'tbody') {
+        for (final tr in section.children ?? <md.Node>[]) {
+          if (tr is md.Element && tr.tag == 'tr') {
+            final count = tr.children?.whereType<md.Element>().length ?? 0;
+            if (count > maxCols) maxCols = count;
+          }
+        }
+      }
+    }
+    return maxCols;
+  }
+
+  bool _containsImage(md.Node node) {
+    if (node is! md.Element) return false;
+    if (node.tag == 'img') return true;
+    final children = node.children;
+    if (children == null) return false;
+    return children.any(_containsImage);
+  }
+
+  (md.Element, String?)? _extractImageNode(md.Node node) {
+    if (node is! md.Element) return null;
+    if (node.tag == 'img') return (node, null);
+    if (node.tag == 'a') {
+      final nonEmpty = (node.children ?? <md.Node>[]).where((child) {
+        if (child is md.Text) return child.text.trim().isNotEmpty;
+        return true;
+      }).toList();
+      if (nonEmpty.length == 1 &&
+          nonEmpty.first is md.Element &&
+          (nonEmpty.first as md.Element).tag == 'img') {
+        return (nonEmpty.first as md.Element, node.attributes['href']);
+      }
+    }
+    return null;
+  }
+
+  Future<List<pw.Widget>> _buildMixedInlineWidgets(
+    List<md.Node> nodes, {
+    required pw.TextStyle baseStyle,
+    required pw.CrossAxisAlignment crossAxisAlignment,
+    required double? maxImageWidth,
+    required double maxImageHeight,
+    required bool showImageCaption,
+    required double imageVerticalPadding,
+    required double textBottomPadding,
+  }) async {
+    final widgets = <pw.Widget>[];
+    final pendingInline = <md.Node>[];
+
+    void flushInline() {
+      if (pendingInline.isEmpty) return;
+      final hasVisibleText = pendingInline.any(
+        (n) => n.textContent.trim().isNotEmpty,
+      );
+      if (hasVisibleText) {
+        final spans = _convertInlineNodes(pendingInline);
+        if (spans.isNotEmpty) {
+          widgets.add(
+            pw.Padding(
+              padding: pw.EdgeInsets.only(bottom: textBottomPadding),
+              child: pw.RichText(
+                text: pw.TextSpan(children: spans, style: baseStyle),
+              ),
+            ),
+          );
+        }
+      }
+      pendingInline.clear();
+    }
+
+    for (final node in nodes) {
+      final extracted = _extractImageNode(node);
+      if (extracted != null) {
+        flushInline();
+        final (imgElement, href) = extracted;
+        final imgWidget = await _buildImageElement(
+          imgElement,
+          maxWidth: maxImageWidth,
+          maxHeight: maxImageHeight,
+          showCaption: showImageCaption,
+          verticalPadding: imageVerticalPadding,
+          crossAxisAlignment: crossAxisAlignment,
+        );
+        if (imgWidget != null) {
+          if (href != null && href.isNotEmpty) {
+            widgets.add(pw.UrlLink(destination: href, child: imgWidget));
+          } else {
+            widgets.add(imgWidget);
+          }
+        }
+      } else {
+        pendingInline.add(node);
+      }
+    }
+    flushInline();
+    return widgets;
+  }
+
+  pw.CrossAxisAlignment _crossAxisForAlignment(pw.Alignment alignment) {
+    if (alignment == pw.Alignment.center) return pw.CrossAxisAlignment.center;
+    if (alignment == pw.Alignment.centerRight) return pw.CrossAxisAlignment.end;
+    return pw.CrossAxisAlignment.start;
   }
 
   pw.Alignment _parseAlignment(String? align) {
@@ -764,54 +950,94 @@ class _MarkdownToPdfConverter {
     }
   }
 
-  Future<pw.Widget?> _buildImageElement(md.Element element) async {
+  Future<pw.Widget?> _buildImageElement(
+    md.Element element, {
+    double? maxWidth,
+    double maxHeight = 300,
+    bool showCaption = true,
+    double verticalPadding = 8,
+    pw.CrossAxisAlignment crossAxisAlignment = pw.CrossAxisAlignment.start,
+  }) async {
     final src = element.attributes['src'];
     final alt = element.attributes['alt'] ?? '';
 
     if (src == null || src.isEmpty) return null;
 
-    try {
-      String imagePath = src;
-      if (!p.isAbsolute(imagePath) && basePath != null) {
-        imagePath = p.normalize(p.join(basePath!, imagePath));
-      }
+    final resolved = ImageResolver.resolve(src, basePath: basePath);
+    if (resolved != null) {
+      try {
+        Uint8List? imageBytes;
+        switch (resolved) {
+          case LocalFileImage(:final path):
+            final file = File(path);
+            if (await file.exists()) {
+              imageBytes = await file.readAsBytes();
+            }
+          case DataUriImage(:final uriData):
+            if (uriData.mimeType.startsWith('image/')) {
+              imageBytes = uriData.contentAsBytes();
+            }
+          case NetworkImageTarget(:final uri):
+            final response =
+                await http.get(uri).timeout(const Duration(seconds: 5));
+            if (response.statusCode == 200) {
+              imageBytes = response.bodyBytes;
+            }
+          case ResourceImageTarget(:final path):
+            final data = await rootBundle.load(path);
+            imageBytes = data.buffer.asUint8List();
+        }
 
-      final file = File(imagePath);
-      if (await file.exists()) {
-        final imageBytes = await file.readAsBytes();
-        final image = pw.MemoryImage(imageBytes);
-        return pw.Padding(
-          padding: const pw.EdgeInsets.symmetric(vertical: 8),
-          child: pw.Column(
-            crossAxisAlignment: pw.CrossAxisAlignment.start,
-            children: [
-              pw.ConstrainedBox(
-                constraints: const pw.BoxConstraints(maxHeight: 300),
-                child: pw.Image(image, fit: pw.BoxFit.contain),
-              ),
-              if (alt.isNotEmpty)
-                pw.Padding(
-                  padding: const pw.EdgeInsets.only(top: 4),
-                  child: pw.Text(
-                    alt,
-                    style: pw.TextStyle(
-                      font: fonts.regular,
-                      fontSize: 8.5,
-                      color: _textMuted,
-                    ),
+        if (imageBytes != null && imageBytes.isNotEmpty) {
+          final image = pw.MemoryImage(imageBytes);
+          final double? boundedWidth = resolved.width != null
+              ? (maxWidth != null
+                  ? resolved.width!.clamp(1.0, maxWidth)
+                  : resolved.width!)
+              : null;
+          final double? boundedHeight = resolved.height?.clamp(1.0, maxHeight);
+          return pw.Padding(
+            padding: pw.EdgeInsets.symmetric(vertical: verticalPadding),
+            child: pw.Column(
+              crossAxisAlignment: crossAxisAlignment,
+              mainAxisSize: pw.MainAxisSize.min,
+              children: [
+                pw.ConstrainedBox(
+                  constraints: pw.BoxConstraints(
+                    maxWidth: maxWidth ?? double.infinity,
+                    maxHeight: maxHeight,
+                  ),
+                  child: pw.Image(
+                    image,
+                    width: boundedWidth,
+                    height: boundedHeight,
+                    fit: pw.BoxFit.contain,
                   ),
                 ),
-            ],
-          ),
-        );
+                if (showCaption && alt.isNotEmpty)
+                  pw.Padding(
+                    padding: const pw.EdgeInsets.only(top: 4),
+                    child: pw.Text(
+                      alt,
+                      style: pw.TextStyle(
+                        font: fonts.regular,
+                        fontSize: 8.5,
+                        color: _textMuted,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          );
+        }
+      } catch (_) {
+        // Ignore image load error and fallback
       }
-    } catch (_) {
-      // Ignore image load error and fallback
     }
 
-    // Fallback if image not found on disk
+    // Fallback if image not found or cannot be loaded
     return pw.Padding(
-      padding: const pw.EdgeInsets.symmetric(vertical: 4),
+      padding: pw.EdgeInsets.symmetric(vertical: verticalPadding.clamp(2.0, 4.0)),
       child: pw.Text(
         alt.isNotEmpty ? '[Image: $alt]' : '[Image: $src]',
         style: pw.TextStyle(
@@ -888,6 +1114,20 @@ class _MarkdownToPdfConverter {
                 decoration: pw.TextDecoration.lineThrough,
               ),
             ));
+            break;
+
+          case 'img':
+            final alt = node.attributes['alt'] ?? '';
+            final src = node.attributes['src'] ?? '';
+            final label = alt.isNotEmpty ? alt : src;
+            if (label.isNotEmpty) {
+              spans.add(pw.TextSpan(
+                text: '[Image: $label]',
+                style: (inheritedStyle ?? const pw.TextStyle()).copyWith(
+                  color: _textMuted,
+                ),
+              ));
+            }
             break;
 
           default:

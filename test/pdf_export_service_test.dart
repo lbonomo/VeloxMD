@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
@@ -216,6 +217,48 @@ def hello():
           expect(bytes, isNotEmpty, reason: 'Failed for $filePath');
           expect(String.fromCharCodes(bytes.take(5)), equals('%PDF-'), reason: 'Failed for $filePath');
         }
+      }
+    });
+
+    test('embeds local images inside table cells and mixed paragraphs', () async {
+      final tempDir = Directory.systemTemp.createTempSync('veloxmd_pdf_img');
+      try {
+        final subDir = Directory(p.join(tempDir.path, 'capturas'))..createSync();
+        final pngBytes = base64Decode(
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+        );
+        File(p.join(subDir.path, 'a.png')).writeAsBytesSync(pngBytes);
+        File(p.join(subDir.path, 'b 1.png')).writeAsBytesSync(pngBytes);
+
+        const markdown = '''
+# Visual Preview
+
+| First | Second |
+| :---: | :---: |
+| ![Shot A](capturas/a.png) | ![Shot B](capturas/b%201.png#120x240) |
+
+[![Linked A](capturas/a.png)](https://example.com)
+
+Before ![Inline A](capturas/a.png) after.
+
+| Missing |
+| :---: |
+| ![No such file](capturas/missing.png) |
+''';
+
+        final bytes = await PdfExportService.generatePdf(
+          markdown: markdown,
+          title: 'Images',
+          basePath: tempDir.path,
+          fontConfig: testFontConfig,
+        );
+
+        expect(bytes, isNotEmpty);
+        expect(String.fromCharCodes(bytes.take(5)), equals('%PDF-'));
+        final pdfLatin1 = latin1.decode(bytes);
+        expect(pdfLatin1, contains('/Subtype/Image'));
+      } finally {
+        tempDir.deleteSync(recursive: true);
       }
     });
   });

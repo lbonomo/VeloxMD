@@ -1,7 +1,9 @@
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show RenderAbstractViewport;
 import 'package:flutter/services.dart' show Clipboard, ClipboardData;
-import 'dart:convert';
 
 import 'package:flutter_markdown/flutter_markdown.dart';
 import 'package:flutter_highlight/themes/github.dart';
@@ -10,6 +12,7 @@ import 'package:url_launcher/url_launcher.dart';
 import 'package:markdown/markdown.dart' as md;
 import 'package:highlight/highlight.dart' show highlight, Node;
 
+import '../services/image_resolver.dart';
 import 'mermaid_view.dart';
 
 /// Stable [GlobalKey]s for rendered ```mermaid``` diagrams, keyed by diagram
@@ -619,6 +622,7 @@ class MarkdownViewer extends StatelessWidget {
         vertical: 24,
       ),
       imageDirectory: basePath,
+      sizedImageBuilder: (config) => _buildMarkdownImage(context, config),
       extensionSet: buildMarkdownExtensionSet(query),
       builders: <String, MarkdownElementBuilder>{
         'codeblock': _CodeBlockBuilder(
@@ -657,6 +661,109 @@ class MarkdownViewer extends StatelessWidget {
         }
       },
       styleSheet: _buildStyleSheet(context, isDark),
+    );
+  }
+
+  Widget _buildMarkdownImage(BuildContext context, MarkdownImageConfig config) {
+    final resolved = ImageResolver.resolve(
+      config.uri.toString(),
+      basePath: basePath,
+      width: config.width,
+      height: config.height,
+    );
+
+    Widget buildError(BuildContext ctx, Object error, StackTrace? stackTrace) =>
+        _buildImageFallback(ctx, config);
+
+    Widget imageWidget;
+    switch (resolved) {
+      case LocalFileImage(:final path, :final width, :final height):
+        imageWidget = Image.file(
+          File(path),
+          width: width,
+          height: height,
+          fit: BoxFit.contain,
+          semanticLabel: config.alt,
+          errorBuilder: buildError,
+        );
+      case NetworkImageTarget(:final uri, :final width, :final height):
+        imageWidget = Image.network(
+          uri.toString(),
+          width: width,
+          height: height,
+          fit: BoxFit.contain,
+          semanticLabel: config.alt,
+          errorBuilder: buildError,
+        );
+      case ResourceImageTarget(:final path, :final width, :final height):
+        imageWidget = Image.asset(
+          path,
+          width: width,
+          height: height,
+          fit: BoxFit.contain,
+          semanticLabel: config.alt,
+          errorBuilder: buildError,
+        );
+      case DataUriImage(:final uriData, :final width, :final height):
+        if (uriData.mimeType.startsWith('image/')) {
+          try {
+            imageWidget = Image.memory(
+              uriData.contentAsBytes(),
+              width: width,
+              height: height,
+              fit: BoxFit.contain,
+              semanticLabel: config.alt,
+              errorBuilder: buildError,
+            );
+          } catch (_) {
+            return _buildImageFallback(context, config);
+          }
+        } else {
+          return _buildImageFallback(context, config);
+        }
+      case null:
+        return _buildImageFallback(context, config);
+    }
+
+    if (config.title != null && config.title!.isNotEmpty) {
+      return Tooltip(message: config.title!, child: imageWidget);
+    }
+    return imageWidget;
+  }
+
+  Widget _buildImageFallback(BuildContext context, MarkdownImageConfig config) {
+    final theme = Theme.of(context);
+    final label = (config.alt != null && config.alt!.trim().isNotEmpty)
+        ? config.alt!.trim()
+        : config.uri.toString();
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      decoration: BoxDecoration(
+        color: theme.colorScheme.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(color: theme.colorScheme.outlineVariant),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            Icons.broken_image_outlined,
+            size: 18,
+            color: theme.colorScheme.onSurfaceVariant,
+          ),
+          const SizedBox(width: 8),
+          Flexible(
+            child: Text(
+              label,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+              overflow: TextOverflow.ellipsis,
+              maxLines: 2,
+            ),
+          ),
+        ],
+      ),
     );
   }
 
