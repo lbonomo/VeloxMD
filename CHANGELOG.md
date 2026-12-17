@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 1.2.0 - 2026-12-17
+
+### ✨ Features
+- **Image rendering in Markdown preview and PDF export**:
+  - Added a shared `ImageResolver` supporting relative/absolute local paths (including `./`, `../`, percent-encoded paths, and query strings), `file://` URIs, `http`/`https` URLs, inline `data:` URIs, `resource:` assets, and `#WxH` size fragments.
+  - Updated `MarkdownViewer` to resolve and render images with `sizedImageBuilder`, fixing relative image paths when `basePath` has no trailing separator and showing a themed broken-image fallback when an image fails to load.
+  - Updated `PdfExportService` to embed images inside Markdown table cells (`<th>`, `<td>`, and `<tr>`), mixed text-and-image paragraphs, and linked images (`[![alt](img)](url)`), with `FlexColumnWidth`, cell-bounded sizing, repeating headers, and `pw.Inseparable` to prevent orphan headers across page breaks.
+
+### 📦 Packaging & Distribution
+- Added Windows MSIX packaging and Microsoft Store workflow with Partner Center identity.
+- Configured Windows installer SignPath code signing and per-user installation.
+- Added GitHub Pages site, MIT license, privacy policy, and code signing policy.
+
 ## 1.1.1 - 2026-11-06
 
 ### 🐛 Fixes
